@@ -1,0 +1,184 @@
+{
+  "name": "03 - Monitor de Erros via Webhook",
+  "nodes": [
+    {
+      "id": "8f7ad9b2-f514-49e1-be05-24af9eef6333",
+      "name": "Webhook de Erro",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "monitor-erros",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "webhookId": "888960ff-3349-45d7-ab40-a8c902545279"
+    },
+    {
+      "id": "78bf7ac2-8ac1-4f83-a51a-cc569aead1bc",
+      "name": "Enriquecer Evento",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Enriquece o evento de erro: timestamp e severidade por palavras-chave\nconst corpo = $input.first().json.body || $input.first().json;\n\nconst origem = String(corpo.origem || 'desconhecida').trim();\nconst erro = String(corpo.erro || '').trim();\nlet payload = '';\nif (corpo.payload !== undefined && corpo.payload !== null) {\n  payload = typeof corpo.payload === 'string' ? corpo.payload : JSON.stringify(corpo.payload);\n}\n\nconst palavrasCriticas = [\n  'critical', 'fatal', 'timeout', 'exception', 'traceback',\n  'denied', 'unauthorized', 'crash', 'indisponivel', 'connection refused',\n  '500', '502', '503',\n];\n\nconst textoBusca = (origem + ' ' + erro).toLowerCase();\nconst severidade = palavrasCriticas.some((p) => textoBusca.includes(p)) ? 'alta' : 'normal';\n\nreturn [{\n  json: {\n    origem,\n    erro,\n    payload: payload.slice(0, 1000),\n    severidade,\n    timestamp: new Date().toISOString(),\n  },\n}];\n"
+      }
+    },
+    {
+      "id": "47a4c2ae-f737-4c7c-9184-e74a020667cc",
+      "name": "Severidade Alta?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "e0c78538-5de0-4290-b8cf-ed347d176c90",
+              "leftValue": "={{ $json.severidade }}",
+              "rightValue": "alta",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "5381adf9-06dd-4057-8ccb-0cdb8ed99261",
+      "name": "Enviar Alerta",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        -100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.ALERT_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: '[ALERTA] Erro de severidade ALTA em ' + $json.origem + ' as ' + $json.timestamp + ': ' + $json.erro }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "a6ba5d60-e4bd-43e2-b20d-2bcc59701ba4",
+      "name": "Registrar no Log de Erros",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "SEU_SPREADSHEET_ID_AQUI"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "LogErros"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "timestamp": "={{ $json.timestamp }}",
+            "origem": "={{ $json.origem }}",
+            "severidade": "={{ $json.severidade }}",
+            "erro": "={{ $json.erro }}",
+            "payload": "={{ $json.payload }}"
+          },
+          "matchingColumns": [],
+          "schema": []
+        },
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Webhook de Erro": {
+      "main": [
+        [
+          {
+            "node": "Enriquecer Evento",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Enriquecer Evento": {
+      "main": [
+        [
+          {
+            "node": "Severidade Alta?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Severidade Alta?": {
+      "main": [
+        [
+          {
+            "node": "Enviar Alerta",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Registrar no Log de Erros",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Enviar Alerta": {
+      "main": [
+        [
+          {
+            "node": "Registrar no Log de Erros",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}

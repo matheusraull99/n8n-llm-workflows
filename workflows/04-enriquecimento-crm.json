@@ -1,0 +1,260 @@
+{
+  "name": "04 - Enriquecimento de CRM via CNPJ + LLM",
+  "nodes": [
+    {
+      "id": "fe627c8d-9653-41e2-bf49-0d080b64d08c",
+      "name": "Webhook Novo Cliente",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "enriquecer-cliente",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "webhookId": "3046ad07-4c1f-45ad-9270-5fe7a8d79df8"
+    },
+    {
+      "id": "ccbaacb4-27be-4bd4-b610-fac078602640",
+      "name": "Validar CNPJ",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Valida a entrada e normaliza o CNPJ (somente digitos)\nconst corpo = $input.first().json.body || $input.first().json;\n\nconst nome = String(corpo.nome || '').trim();\nconst cnpj = String(corpo.cnpj || '').replace(/\\D/g, '');\n\nif (!nome) {\n  throw new Error('Campo \"nome\" obrigatorio');\n}\nif (cnpj.length !== 14) {\n  throw new Error('CNPJ invalido: esperado 14 digitos, recebido \"' + String(corpo.cnpj || '') + '\"');\n}\n\nreturn [{ json: { nome, cnpj } }];\n"
+      }
+    },
+    {
+      "id": "ec3c9f24-e405-4db9-99e0-f4f579d82762",
+      "name": "BrasilAPI - Consultar CNPJ",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "=https://brasilapi.com.br/api/cnpj/v1/{{ $json.cnpj }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "bce04905-9b10-4509-b520-6f85f72cd84e",
+      "name": "Mesclar Dados",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Mescla a entrada do webhook com os dados publicos da BrasilAPI e monta o prompt\nconst api = $input.first().json;\nconst entrada = $('Validar CNPJ').first().json;\n\nconst empresa = {\n  nome_contato: entrada.nome,\n  cnpj: entrada.cnpj,\n  razao_social: api.razao_social || '',\n  nome_fantasia: api.nome_fantasia || '',\n  atividade_principal: api.cnae_fiscal_descricao || '',\n  porte: api.porte || '',\n  municipio: api.municipio || '',\n  uf: api.uf || '',\n  situacao_cadastral: api.descricao_situacao_cadastral || '',\n  telefone: api.ddd_telefone_1 || '',\n  enriquecido_em: new Date().toISOString(),\n};\n\nconst prompt = [\n  'Voce e um SDR experiente. Com base nos dados publicos da empresa abaixo,',\n  'escreva uma nota de abordagem comercial de EXATAMENTE 2 frases, em portugues,',\n  'personalizada e profissional. Responda SOMENTE com o texto da nota, sem markdown.',\n  '',\n  JSON.stringify(empresa, null, 2),\n].join('\\n');\n\nreturn [{ json: { ...empresa, prompt } }];\n"
+      }
+    },
+    {
+      "id": "b4232c88-f900-474f-8a6e-9e79399b382c",
+      "name": "Gemini - Nota Comercial",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-goog-api-key",
+              "value": "={{ $env.GEMINI_API_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ contents: [{ parts: [{ text: $json.prompt }] }], generationConfig: { temperature: 0.2 } }) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "7922dd5c-76ff-4790-af98-ad01a71865d8",
+      "name": "Extrair Nota",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Extrai a nota comercial com fallback seguro e remove o prompt do item final\nconst resposta = $input.first().json;\nconst empresa = $('Mesclar Dados').first().json;\n\nlet nota = '';\ntry {\n  nota = resposta.candidates[0].content.parts[0].text || '';\n} catch (e) {\n  nota = '';\n}\n\nnota = nota.replace(/```/g, '').replace(/\\s+/g, ' ').trim();\n\nif (!nota) {\n  nota = 'Empresa ' + (empresa.razao_social || empresa.nome_fantasia || empresa.cnpj) +\n    ' enriquecida automaticamente; nota comercial pendente de geracao manual.';\n}\n\nconst { prompt, ...dados } = empresa;\n\nreturn [{ json: { ...dados, nota_comercial: nota } }];\n"
+      }
+    },
+    {
+      "id": "3aa243e1-7b3c-463a-bccd-1690a88dc82b",
+      "name": "Atualizar CRM",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        -100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CRM_API_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "b9c02fbf-a7f9-4b07-aae4-517d81dbca8c",
+      "name": "Backup na Planilha",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1320,
+        100
+      ],
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "SEU_SPREADSHEET_ID_AQUI"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Enriquecimento"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "enriquecido_em": "={{ $json.enriquecido_em }}",
+            "nome_contato": "={{ $json.nome_contato }}",
+            "cnpj": "={{ $json.cnpj }}",
+            "razao_social": "={{ $json.razao_social }}",
+            "nome_fantasia": "={{ $json.nome_fantasia }}",
+            "atividade_principal": "={{ $json.atividade_principal }}",
+            "porte": "={{ $json.porte }}",
+            "municipio": "={{ $json.municipio }}",
+            "uf": "={{ $json.uf }}",
+            "situacao_cadastral": "={{ $json.situacao_cadastral }}",
+            "telefone": "={{ $json.telefone }}",
+            "nota_comercial": "={{ $json.nota_comercial }}"
+          },
+          "matchingColumns": [],
+          "schema": []
+        },
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Webhook Novo Cliente": {
+      "main": [
+        [
+          {
+            "node": "Validar CNPJ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validar CNPJ": {
+      "main": [
+        [
+          {
+            "node": "BrasilAPI - Consultar CNPJ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "BrasilAPI - Consultar CNPJ": {
+      "main": [
+        [
+          {
+            "node": "Mesclar Dados",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mesclar Dados": {
+      "main": [
+        [
+          {
+            "node": "Gemini - Nota Comercial",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini - Nota Comercial": {
+      "main": [
+        [
+          {
+            "node": "Extrair Nota",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extrair Nota": {
+      "main": [
+        [
+          {
+            "node": "Atualizar CRM",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Backup na Planilha",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}

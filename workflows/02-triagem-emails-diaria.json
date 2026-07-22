@@ -1,0 +1,190 @@
+{
+  "name": "02 - Triagem Diaria de Emails com LLM",
+  "nodes": [
+    {
+      "id": "f3f69d3e-063c-4b67-ab02-3564f86c0d90",
+      "name": "Todo Dia Util 8h",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 8 * * 1-5"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "3008d599-c171-46bb-bc5a-38e8d370edaf",
+      "name": "Gmail - Nao Lidos 24h",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "getAll",
+        "returnAll": false,
+        "limit": 50,
+        "simple": true,
+        "filters": {
+          "q": "is:unread newer_than:1d"
+        },
+        "options": {}
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "3abdaa75-870a-4677-a618-6ef018d08067",
+      "name": "Consolidar Emails",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Consolida os emails nao lidos em um unico texto e monta o prompt do LLM\nconst itens = $input.all();\n\nif (itens.length === 0) {\n  return [{\n    json: {\n      total: 0,\n      prompt: [\n        'Voce e um assistente executivo.',\n        'Nenhum email nao lido foi encontrado nas ultimas 24 horas.',\n        'Escreva uma unica frase em portugues informando isso de forma amigavel.',\n      ].join('\\n'),\n    },\n  }];\n}\n\nconst linhas = itens.map((item, i) => {\n  const j = item.json;\n  // O output \"simplify\" do Gmail pode variar entre versoes; leitura defensiva\n  let de = 'desconhecido';\n  if (j.from && j.from.value && j.from.value[0] && j.from.value[0].address) {\n    de = j.from.value[0].address;\n  } else if (typeof j.From === 'string') {\n    de = j.From;\n  } else if (typeof j.from === 'string') {\n    de = j.from;\n  }\n  const assunto = j.subject || j.Subject || '(sem assunto)';\n  const trecho = String(j.snippet || j.textPlain || j.text || '').replace(/\\s+/g, ' ').slice(0, 200);\n  return (i + 1) + '. De: ' + de + ' | Assunto: ' + assunto + ' | Trecho: ' + trecho;\n});\n\nconst prompt = [\n  'Voce e um assistente executivo. Abaixo esta a lista de emails NAO LIDOS das ultimas 24 horas (' + itens.length + ' no total).',\n  'Escreva em portugues, em TEXTO PURO (sem markdown):',\n  '1) Uma visao geral de 2 frases.',\n  '2) Os TOP 5 emails mais importantes, em ordem de prioridade, cada um com remetente, assunto e acao sugerida.',\n  '',\n  linhas.join('\\n'),\n].join('\\n');\n\nreturn [{ json: { total: itens.length, prompt } }];\n"
+      }
+    },
+    {
+      "id": "309365c5-9100-49ed-b816-ed70db677732",
+      "name": "Gemini - Resumir e Priorizar",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-goog-api-key",
+              "value": "={{ $env.GEMINI_API_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ contents: [{ parts: [{ text: $json.prompt }] }], generationConfig: { temperature: 0.2 } }) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "a24b5358-9f25-40d7-b089-667552157e61",
+      "name": "Extrair Resumo",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Extrai o texto do resumo com fallback seguro\nconst resposta = $input.first().json;\nconst meta = $('Consolidar Emails').first().json;\n\nlet resumo = '';\ntry {\n  resumo = resposta.candidates[0].content.parts[0].text || '';\n} catch (e) {\n  resumo = '';\n}\n\nresumo = resumo.replace(/```/g, '').trim();\n\nif (!resumo) {\n  resumo = 'Nao foi possivel gerar o resumo automaticamente hoje. Total de emails nao lidos nas ultimas 24h: ' + (meta.total || 0) + '.';\n}\n\nreturn [{ json: { resumo, total: meta.total || 0 } }];\n"
+      }
+    },
+    {
+      "id": "60314720-e33d-4fc8-aaef-005e4bc11bcf",
+      "name": "Gmail - Enviar Resumo do Dia",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1100,
+        0
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "send",
+        "sendTo": "={{ $env.RESUMO_EMAIL_DESTINO }}",
+        "subject": "=Resumo do dia - emails nao lidos ({{ $now.toFormat('dd/LL/yyyy') }})",
+        "emailType": "text",
+        "message": "={{ $json.resumo }}",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Todo Dia Util 8h": {
+      "main": [
+        [
+          {
+            "node": "Gmail - Nao Lidos 24h",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail - Nao Lidos 24h": {
+      "main": [
+        [
+          {
+            "node": "Consolidar Emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Consolidar Emails": {
+      "main": [
+        [
+          {
+            "node": "Gemini - Resumir e Priorizar",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini - Resumir e Priorizar": {
+      "main": [
+        [
+          {
+            "node": "Extrair Resumo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extrair Resumo": {
+      "main": [
+        [
+          {
+            "node": "Gmail - Enviar Resumo do Dia",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/Sao_Paulo"
+  },
+  "pinData": {}
+}

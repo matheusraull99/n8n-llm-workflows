@@ -1,0 +1,323 @@
+{
+  "name": "01 - Lead Intake + Classificacao com LLM",
+  "nodes": [
+    {
+      "id": "abba5b78-8265-4a59-bc61-1085393dc732",
+      "name": "Webhook Lead",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lead-intake",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "webhookId": "6b6c53a9-5939-4599-aae7-4585bfac5cc8"
+    },
+    {
+      "id": "dde85437-bafc-4252-8fce-010afbc24e44",
+      "name": "Validar e Normalizar",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Valida e normaliza o lead recebido pelo webhook e monta o prompt do LLM\nconst corpo = $input.first().json.body || $input.first().json;\n\nconst nome = String(corpo.nome || '').trim();\nconst email = String(corpo.email || '').trim().toLowerCase();\nconst mensagem = String(corpo.mensagem || '').trim();\n\nconst erros = [];\nif (!nome) erros.push('campo \"nome\" obrigatorio');\nif (!email || !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email)) erros.push('campo \"email\" invalido');\nif (!mensagem) erros.push('campo \"mensagem\" obrigatorio');\n\nif (erros.length > 0) {\n  throw new Error('Lead invalido: ' + erros.join('; '));\n}\n\nconst prompt = [\n  'Voce e um classificador de leads de uma empresa de servicos.',\n  'Analise o lead abaixo e responda SOMENTE com um JSON valido, sem markdown e sem texto extra, no formato:',\n  '{\"intencao\": \"comercial\" | \"suporte\" | \"spam\", \"urgencia\": <numero inteiro de 1 a 5>, \"resumo\": \"<resumo de 1 linha em portugues>\"}',\n  '',\n  'Nome: ' + nome,\n  'Email: ' + email,\n  'Mensagem: ' + mensagem,\n].join('\\n');\n\nreturn [{\n  json: {\n    nome,\n    email,\n    mensagem,\n    recebido_em: new Date().toISOString(),\n    prompt,\n  },\n}];\n"
+      }
+    },
+    {
+      "id": "bcadeec7-8ed8-4f6a-9d48-25f96cae83fe",
+      "name": "Gemini - Classificar Lead",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-goog-api-key",
+              "value": "={{ $env.GEMINI_API_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ contents: [{ parts: [{ text: $json.prompt }] }], generationConfig: { temperature: 0.2 } }) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "181d3daa-bb7f-4e59-9905-1997b927713c",
+      "name": "Parse Defensivo",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Parse defensivo da resposta do Gemini: nunca deixa o workflow quebrar\nconst resposta = $input.first().json;\nconst lead = $('Validar e Normalizar').first().json;\n\nlet texto = '';\ntry {\n  texto = resposta.candidates[0].content.parts[0].text || '';\n} catch (e) {\n  texto = '';\n}\n\n// Remove cercas de markdown que o modelo eventualmente adiciona\ntexto = texto.replace(/```json/gi, '').replace(/```/g, '').trim();\n\n// Valores padrao seguros caso o parse falhe\nlet classificacao = {\n  intencao: 'suporte',\n  urgencia: 3,\n  resumo: 'Nao foi possivel classificar automaticamente; revisar manualmente.',\n  parse_ok: false,\n};\n\ntry {\n  const parsed = JSON.parse(texto);\n  const intencoesValidas = ['comercial', 'suporte', 'spam'];\n  const intencao = intencoesValidas.includes(parsed.intencao) ? parsed.intencao : 'suporte';\n  let urgencia = parseInt(parsed.urgencia, 10);\n  if (isNaN(urgencia)) urgencia = 3;\n  urgencia = Math.max(1, Math.min(5, urgencia)); // clamp 1-5\n  classificacao = {\n    intencao,\n    urgencia,\n    resumo: String(parsed.resumo || '').slice(0, 300) || 'Sem resumo.',\n    parse_ok: true,\n  };\n} catch (e) {\n  // mantem os valores padrao\n}\n\nreturn [{\n  json: {\n    nome: lead.nome,\n    email: lead.email,\n    mensagem: lead.mensagem,\n    recebido_em: lead.recebido_em,\n    ...classificacao,\n  },\n}];\n"
+      }
+    },
+    {
+      "id": "e9217d25-d8b5-4d72-a88f-a375526afc05",
+      "name": "Urgente?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "2d1e31b7-882b-42f3-82b7-2ab424ef24bf",
+              "leftValue": "={{ $json.urgencia }}",
+              "rightValue": 4,
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "0fc8ef06-ce67-4c0d-b381-de4f31504c19",
+      "name": "Sinalizar Urgente",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1100,
+        -100
+      ],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": true,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "81f1f232-d2e4-413e-8c47-5f1051ac7e96",
+              "name": "urgente",
+              "value": "SIM",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "9a07b4e8-ff37-4fdf-b7a1-f9a45580754e",
+      "name": "Sinalizar Normal",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1100,
+        100
+      ],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": true,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "e15e0781-331a-4222-8b1b-0bdfc4b372fd",
+              "name": "urgente",
+              "value": "NAO",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "d2860146-2bfe-41a5-8dd4-6c1610e41f3d",
+      "name": "Registrar Lead na Planilha",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1320,
+        0
+      ],
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "SEU_SPREADSHEET_ID_AQUI"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Leads"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "recebido_em": "={{ $json.recebido_em }}",
+            "nome": "={{ $json.nome }}",
+            "email": "={{ $json.email }}",
+            "mensagem": "={{ $json.mensagem }}",
+            "intencao": "={{ $json.intencao }}",
+            "urgencia": "={{ $json.urgencia }}",
+            "resumo": "={{ $json.resumo }}",
+            "urgente": "={{ $json.urgente }}",
+            "parse_ok": "={{ $json.parse_ok }}"
+          },
+          "matchingColumns": [],
+          "schema": []
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "369e7c5c-d941-4ea2-825e-220385711d52",
+      "name": "Responder Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1540,
+        0
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'ok', intencao: $('Parse Defensivo').first().json.intencao, urgencia: $('Parse Defensivo').first().json.urgencia, resumo: $('Parse Defensivo').first().json.resumo }) }}",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Webhook Lead": {
+      "main": [
+        [
+          {
+            "node": "Validar e Normalizar",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validar e Normalizar": {
+      "main": [
+        [
+          {
+            "node": "Gemini - Classificar Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini - Classificar Lead": {
+      "main": [
+        [
+          {
+            "node": "Parse Defensivo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Defensivo": {
+      "main": [
+        [
+          {
+            "node": "Urgente?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Urgente?": {
+      "main": [
+        [
+          {
+            "node": "Sinalizar Urgente",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sinalizar Normal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sinalizar Urgente": {
+      "main": [
+        [
+          {
+            "node": "Registrar Lead na Planilha",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sinalizar Normal": {
+      "main": [
+        [
+          {
+            "node": "Registrar Lead na Planilha",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Registrar Lead na Planilha": {
+      "main": [
+        [
+          {
+            "node": "Responder Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}
